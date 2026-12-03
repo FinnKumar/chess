@@ -2,7 +2,6 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Knightfall Chess</title>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <style>
 :root{--bg:#f4f2ee;--card:#fff;--tx:#222;--mut:#777;--ac:#5b8c2a;--bd:#ddd;--l:#ebecd0;--d:#779556;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 @media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#262421;--card:#312e2b;--tx:#eee;--mut:#9a9690;--bd:#454140}}
@@ -119,142 +118,77 @@ function san(S,m,lg){const p=S.b[m.f],sq=s=>'abcdefgh'[s&7]+(8-(s>>3));let s='';
   if(o.length)s+=o.some(x=>(x.f&7)===(m.f&7))?(o.some(x=>(x.f>>3)===(m.f>>3))?sq(m.f):sq(m.f)[1]):sq(m.f)[0];
   if(cap)s+='x'}
  s+=sq(m.t);if(m.promo)s+='='+m.promo.toUpperCase();return s}
-/* ---------- improved PeerJS networking ---------- */
-// PeerJS Cloud provides signaling. STUN attempts direct connections;
-// TURN relays traffic when direct peer-to-peer connections are blocked.
-const PEER_OPTIONS = {
- debug: 1,
- pingInterval: 5000,
- config: {
-  iceServers: [
-   {urls:'stun:stun.l.google.com:19302'},
-   {urls:'turn:eu-0.turn.peerjs.com:3478',username:'peerjs',credential:'peerjsp'},
-   {urls:'turn:us-0.turn.peerjs.com:3478',username:'peerjs',credential:'peerjsp'}
-  ],
-  iceTransportPolicy:'all',
-  sdpSemantics:'unified-plan'
- }
-};
-function makePeer(id){
- return id ? new Peer(id,PEER_OPTIONS) : new Peer(PEER_OPTIONS);
-}
+/* ---------- PeerJS networking (multi-CDN loader, auto host/client, host migration) ---------- */
+function loadScript(u){return new Promise((ok,no)=>{const e=document.createElement('script');e.src=u;e.onload=ok;e.onerror=()=>no(new Error('load'));document.head.appendChild(e)})}
+async function loadPeerJS(){if(window.Peer)return true;
+ for(const u of['https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js','https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js','https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js','https://fastly.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js']){
+  try{await loadScript(u);if(window.Peer)return true}catch(e){}}
+ return false}
+const PEER_OPTIONS={debug:0,pingInterval:5000,config:{iceServers:[
+ {urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'},{urls:'stun:global.stun.twilio.com:3478'},
+ {urls:['turn:eu-0.turn.peerjs.com:3478','turn:us-0.turn.peerjs.com:3478'],username:'peerjs',credential:'peerjsp'},
+ {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}
+]}};
+const makePeer=id=>id?new Peer(id,PEER_OPTIONS):new Peer(PEER_OPTIONS);
+/* mode: 'host' / 'auto' = try to own the room id, otherwise join whoever owns it.
+   'client' = first attempt only joins (fails fast with "no game"); afterwards behaves like auto,
+   so if the host disappears one of the remaining players takes over the room automatically. */
 function mkRoom(hubId,mode,onReady,onFail){
  const Rm={mem:{},myId:null,conns:[],hc:null,host:false,topics:{},peerH:[],pr:{},dead:false,onClose:null,onReconnect:null};
- let peer,seen=new Set(),ready=false,retryTimer=null,retryCount=0,connecting=false;
- const fire=()=>{
-  const ps=Rm.peers(),j=ps.filter(p=>!seen.has(p.id));
-  seen=new Set(ps.map(p=>p.id));
-  Rm.peerH.slice().forEach(h=>h({peers:ps,joined:j,left:[],updated:[]}));
- };
+ let peer=null,seen=new Set(),ready=false,retry=0,rt=null,hb=null,lastRx=0,initT=null,lostFlag=false;
+ const fire=()=>{const ps=Rm.peers(),j=ps.filter(p=>!seen.has(p.id));seen=new Set(ps.map(p=>p.id));Rm.peerH.slice().forEach(h=>h({peers:ps,joined:j,left:[],updated:[]}))};
  Rm.peers=()=>Object.entries(Rm.mem).map(([id,presence])=>({id,isMe:id===Rm.myId,presence}));
- const deliver=(topic,data,isMe)=>(Rm.topics[topic]||[]).slice().forEach(h=>h({topic,data,isMe}));
- const bcast=(m,x)=>Rm.conns.forEach(c=>{if(c!==x&&c.open){try{c.send(m)}catch(e){console.warn('Peer send failed',e)}}});
- const ok=()=>{if(!ready){ready=true;onReady(Rm)}};
- const bad=e=>{
-  if(!ready){ready=true;clearTimeout(retryTimer);try{peer&&peer.destroy()}catch(x){}onFail(e)}
- };
- Rm.emit=async(topic,data)=>{
-  deliver(topic,data,true);
-  const m={t:'e',topic,data};
-  if(Rm.host)bcast(m);
-  else if(Rm.hc&&Rm.hc.open)Rm.hc.send(m);
-  else throw new Error('Not connected to the room host');
- };
+ const deliver=(topic,data,isMe)=>(Rm.topics[topic]||[]).slice().forEach(h=>{try{h({topic,data,isMe})}catch(e){console.warn(e)}});
+ const bcast=(m,x)=>Rm.conns.forEach(c=>{if(c!==x&&c.open){try{c.send(m)}catch(e){}}});
+ const ok=()=>{if(!ready){ready=true;clearTimeout(initT);onReady(Rm)}};
+ const bad=e=>{if(ready||Rm.dead)return;Rm.dead=true;clearTimeout(initT);cleanup();onFail(e)};
+ Rm.emit=async(topic,data)=>{deliver(topic,data,true);const m={t:'e',topic,data};
+  if(Rm.host)bcast(m);else if(Rm.hc&&Rm.hc.open)Rm.hc.send(m);else throw new Error('Not connected to the room host')};
  Rm.on=(t,h)=>{(Rm.topics[t]=Rm.topics[t]||[]).push(h);return()=>{Rm.topics[t]=Rm.topics[t].filter(x=>x!==h)}};
  Rm.onPeers=h=>{Rm.peerH.push(h);return()=>{Rm.peerH=Rm.peerH.filter(x=>x!==h)}};
- Rm.presence=async p=>{
-  Object.assign(Rm.pr,p);
-  for(const k in Rm.pr)if(Rm.pr[k]===null)delete Rm.pr[k];
+ Rm.presence=async p=>{Object.assign(Rm.pr,p);for(const k in Rm.pr)if(Rm.pr[k]===null)delete Rm.pr[k];
   if(Rm.host){Rm.mem[Rm.myId]={...Rm.pr};bcast({t:'m',m:Rm.mem});fire()}
-  else if(Rm.hc&&Rm.hc.open)Rm.hc.send({t:'p',p:{...Rm.pr}});
- };
- Rm.leave=async()=>{
-  Rm.dead=true;clearTimeout(retryTimer);
-  try{peer&&peer.destroy()}catch(e){}
-  Rm.conns=[];Rm.hc=null;
- };
- function attachPeerRecovery(){
-  peer.on('disconnected',()=>{
-   if(Rm.dead)return;
-   console.warn('PeerJS signaling disconnected; reconnecting');
-   setTimeout(()=>{if(!Rm.dead&&peer&&peer.disconnected){try{peer.reconnect()}catch(e){console.warn('Signaling reconnect failed',e)}}},1200);
-  });
-  peer.on('error',e=>{
-   console.warn('PeerJS error:',e.type,e);
-   if(!ready){if(e.type==='unavailable-id'&&mode==='auto'){try{peer.destroy()}catch(x){}asClient()}else bad(e)}
-   else if(e.type==='network'||e.type==='socket-error'||e.type==='server-error'){
-    if(peer&&peer.disconnected){try{peer.reconnect()}catch(x){}}
-   }
-  });
- }
- function asHost(){
-  peer=makePeer(hubId);attachPeerRecovery();
-  peer.on('open',id=>{Rm.myId=id;Rm.host=true;Rm.mem[id]={...Rm.pr};ok();fire()});
-  peer.on('connection',c=>{
-   c.on('open',()=>{
-    if(Rm.dead){c.close();return}
-    Rm.conns.push(c);
-    try{c.send({t:'m',m:Rm.mem})}catch(e){}
-   });
-   c.on('data',d=>{
-    if(!d||typeof d!=='object')return;
-    if(d.t==='p'){Rm.mem[c.peer]=d.p||{};bcast({t:'m',m:Rm.mem});fire()}
-    else if(d.t==='e'){deliver(d.topic,d.data,false);bcast(d,c)}
-   });
-   c.on('close',()=>{
-    Rm.conns=Rm.conns.filter(x=>x!==c);
-    delete Rm.mem[c.peer];bcast({t:'m',m:Rm.mem});fire();
-   });
-   c.on('error',e=>console.warn('Room connection error:',e));
-  });
- }
- function scheduleClientRetry(){
-  if(Rm.dead||retryTimer)return;
-  retryCount++;
-  retryTimer=setTimeout(()=>{
-   retryTimer=null;
-   if(!Rm.dead)connectHost();
-  },Math.min(8000,1200+retryCount*900));
- }
- function connectHost(){
-  if(Rm.dead||!peer||!Rm.myId||connecting||(Rm.hc&&Rm.hc.open))return;
-  connecting=true;
-  let c;
-  try{c=peer.connect(hubId,{reliable:true})}
-  catch(e){connecting=false;scheduleClientRetry();return}
-  Rm.hc=c;
-  c.on('open',()=>{
-   connecting=false;
-   if(Rm.dead){c.close();return}
-   const wasRetry=retryCount>0;retryCount=0;
-   Rm.mem[Rm.myId]={...Rm.pr};
-   try{c.send({t:'p',p:{...Rm.pr}})}catch(e){}
-   ok();fire();
-   if(wasRetry&&Rm.onReconnect)Rm.onReconnect();
-  });
-  c.on('data',d=>{
-   if(!d||typeof d!=='object')return;
-   if(d.t==='m'){Rm.mem=d.m||{};fire()}
-   else if(d.t==='e')deliver(d.topic,d.data,false);
-  });
-  c.on('close',()=>{
-   if(Rm.hc===c)Rm.hc=null;
-   connecting=false;
-   if(!Rm.dead){if(Rm.onClose)Rm.onClose();scheduleClientRetry()}
-  });
-  c.on('error',e=>{
-   console.warn('Room connection error:',e);
-   if(!c.open){connecting=false;scheduleClientRetry()}
-  });
- }
- function asClient(){
-  peer=makePeer();attachPeerRecovery();
-  peer.on('open',id=>{Rm.myId=id;connectHost()});
- }
- mode==='client'?asClient():asHost();
- setTimeout(()=>{if(!ready)bad({type:'timeout'})},18000);
- return Rm;
-}
+  else if(Rm.hc&&Rm.hc.open){try{Rm.hc.send({t:'p',p:{...Rm.pr}})}catch(e){}}};
+ Rm.leave=async()=>{Rm.dead=true;clearTimeout(initT);cleanup()};
+ function cleanup(){clearTimeout(rt);clearInterval(hb);Rm.conns.forEach(c=>{try{c.close()}catch(e){}});Rm.conns=[];Rm.hc=null;Rm.host=false;const p=peer;peer=null;if(p)try{p.destroy()}catch(e){}}
+ function later(){ // connection lost / failed: tear down and try again (may become the new host)
+  if(Rm.dead)return;
+  if(ready&&!lostFlag){lostFlag=true;if(Rm.onClose)try{Rm.onClose()}catch(e){}}
+  cleanup();retry++;rt=setTimeout(start,Math.min(4000,500*retry))}
+ function recovered(){retry=0;if(!ready)ok();else if(lostFlag){lostFlag=false;if(Rm.onReconnect)try{Rm.onReconnect()}catch(e){}}}
+ function acceptConn(c){
+  c.on('open',()=>{if(Rm.dead||!Rm.host){c.close();return}Rm.conns.push(c);try{c.send({t:'m',m:Rm.mem})}catch(e){}});
+  c.on('data',d=>{if(!d||typeof d!=='object')return;
+   if(d.t==='p'){Rm.mem[c.peer]=d.p||{};bcast({t:'m',m:Rm.mem});fire()}
+   else if(d.t==='e'){deliver(d.topic,d.data,false);bcast(d,c)}});
+  const gone=()=>{Rm.conns=Rm.conns.filter(x=>x!==c);if(Rm.mem[c.peer]){delete Rm.mem[c.peer];bcast({t:'m',m:Rm.mem});fire()}};
+  c.on('close',gone);c.on('error',gone)}
+ function asHost(){let p;try{p=makePeer(hubId)}catch(e){return later()}peer=p;
+  p.on('open',id=>{if(peer!==p)return;Rm.myId=id;Rm.host=true;Rm.mem={[id]:{...Rm.pr}};
+   p.on('connection',acceptConn);
+   clearInterval(hb);hb=setInterval(()=>{if(Rm.host)bcast({t:'m',m:Rm.mem})},2000); // heartbeat so clients can detect a dead host
+   recovered();fire()});
+  p.on('disconnected',()=>{if(peer===p&&!p.destroyed)try{p.reconnect()}catch(e){}});
+  p.on('error',e=>{if(peer!==p)return;
+   if(e.type==='unavailable-id')asClient(false);
+   else if(!Rm.host)later()})}
+ function asClient(first){cleanup();let p;try{p=makePeer()}catch(e){return later()}peer=p;
+  p.on('open',id=>{if(peer!==p)return;Rm.myId=id;
+   const c=p.connect(hubId,{reliable:true});Rm.hc=c;
+   const to=setTimeout(()=>{if(peer===p&&!c.open)later()},9000);
+   c.on('open',()=>{clearTimeout(to);if(peer!==p)return;lastRx=Date.now();Rm.mem[id]={...Rm.pr};try{c.send({t:'p',p:{...Rm.pr}})}catch(e){}
+    clearInterval(hb);hb=setInterval(()=>{if(peer===p&&Date.now()-lastRx>7000)later()},2000);recovered();fire()});
+   c.on('data',d=>{if(!d||typeof d!=='object')return;lastRx=Date.now();
+    if(d.t==='m'){Rm.mem=d.m||{};fire()}else if(d.t==='e')deliver(d.topic,d.data,false)});
+   c.on('close',()=>{clearTimeout(to);if(peer===p)later()});
+   c.on('error',()=>{clearTimeout(to);if(peer===p)later()})});
+  p.on('disconnected',()=>{if(peer===p&&!p.destroyed)try{p.reconnect()}catch(e){}});
+  p.on('error',e=>{if(peer!==p)return;
+   if(e.type==='peer-unavailable'&&!ready&&mode==='client')bad(e); // nobody owns this code
+   else later()})}
+ function start(){if(Rm.dead)return;cleanup();(mode==='client'&&!ready)?asClient(true):asHost()}
+ initT=setTimeout(()=>{if(!ready)bad({type:'timeout'})},22000);
+ start();return Rm}
 /* ---------- game state ---------- */
 let G=null,R=null,sel=-1,drag=null,flip=false,PE={},offs=[],me='',ac;
 const bw=$('bw'),hl=$('hl'),pcs=$('pcs');
@@ -370,5 +304,9 @@ try{$('nm').value=localStorage.getItem('kf-name')||''}catch(e){}
 if(location.hash.length>1)$('code').value=location.hash.slice(1).toLowerCase();
 window.addEventListener('online',()=>{$('conn').textContent='Network restored — reconnecting…';if(R&&R.hc===null){}});
  window.addEventListener('offline',()=>{$('conn').textContent='You are offline. Check your internet connection.'});
- if(!window.Peer){$('conn').textContent='Couldn’t load the networking library (PeerJS). You can still play on this device.';['create','join','spec'].forEach(i=>$(i).disabled=true)}else startLobby();
+ (async()=>{
+  $('conn').textContent='Loading networking…';['create','join','spec'].forEach(i=>$(i).disabled=true);
+  if(await loadPeerJS()){['create','join','spec'].forEach(i=>$(i).disabled=false);startLobby()}
+  else $('conn').textContent='Couldn’t load the networking library (PeerJS) from any CDN. Check your network/proxy — you can still play on this device.';
+ })();
 </script></body></html>
